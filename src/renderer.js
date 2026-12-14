@@ -1,4 +1,4 @@
-/* global HAMA_COLORS, HAMA_COLORS_LAB, findClosestColor, findClosestColorByAlgorithm, buildColorMap */
+/* global HAMA_COLORS, HAMA_COLORS_LAB, findClosestColor, findClosestColorByAlgorithm, buildColorMap, parsePatternCsv */
 
 'use strict';
 
@@ -53,6 +53,30 @@ document.getElementById('btn-new-pattern').addEventListener('click', () => {
 document.getElementById('btn-load-pattern').addEventListener('click', async () => {
   await loadPatternList();
   showView('view-load');
+});
+
+document.getElementById('btn-import-csv').addEventListener('click', async () => {
+  try {
+    const file = await window.electronAPI.importCsv();
+    if (!file) return;
+    const { unknownCodes, ...pattern } = parsePatternCsv(file.text, colorMap);
+    const name = file.name.replace(/[^a-zA-Z0-9_\- ]/g, '_').trim();
+    if (!name) throw new Error('The CSV filename must contain a usable pattern name.');
+    const existing = await window.electronAPI.listPatterns();
+    const overwrite = existing.some(item => item.name.toLowerCase() === name.toLowerCase());
+    const warning = unknownCodes.length
+      ? `\n\nUnknown Hama codes: ${unknownCodes.map(code => 'H' + code).join(', ')}. These will appear grey.`
+      : '';
+    const message = overwrite
+      ? `Replace the saved pattern "${name}" with this CSV?`
+      : `Import and save this CSV as "${name}"?`;
+    if (!confirm(message + warning)) return;
+    const data = { ...pattern, name, date: new Date().toISOString() };
+    await window.electronAPI.savePattern(name, data);
+    openPatternView(data);
+  } catch (err) {
+    alert('Error importing CSV: ' + err.message);
+  }
 });
 
 // ============================================================
@@ -549,7 +573,7 @@ function renderPlateOverview(pattern) {
 
       // Completion progress for this plate
       const pInfo = getPlateProgress(px, py);
-      if (pInfo.done === pInfo.total) {
+      if (pInfo.total > 0 && pInfo.done === pInfo.total) {
         thumb.classList.add('completed');
         const badge = document.createElement('div');
         badge.className = 'plate-complete-badge';
@@ -598,7 +622,8 @@ function renderPlateToCanvas(canvas, pattern, px, py, beadPx, showLabels) {
     for (let col = 0; col < PLATE; col++) {
       const globalRow = py * PLATE + row;
       const globalCol = px * PLATE + col;
-      const code = pattern.colorCodes[globalRow]?.[globalCol] ?? '18';
+      const code = pattern.colorCodes[globalRow]?.[globalCol];
+      if (code == null) continue;
       const color = colorMap[code];
       const cx = col * beadPx + r;
       const cy = row * beadPx + r;
@@ -607,7 +632,7 @@ function renderPlateToCanvas(canvas, pattern, px, py, beadPx, showLabels) {
       // Bead circle
       ctx.beginPath();
       ctx.arc(cx, cy, r * 0.88, 0, Math.PI * 2);
-      ctx.fillStyle = color ? color.hex : '#1a1a1a';
+      ctx.fillStyle = color ? color.hex : '#808080';
       ctx.fill();
 
       // Subtle inner highlight
@@ -638,7 +663,7 @@ function renderPlateToCanvas(canvas, pattern, px, py, beadPx, showLabels) {
 
       // Color code label
       if (showLabels && beadPx >= 20 && !isComplete) {
-        ctx.fillStyle = getLabelColor(color ? color.hex : '#1a1a1a');
+        ctx.fillStyle = getLabelColor(color ? color.hex : '#808080');
         ctx.font = `bold ${Math.max(8, Math.round(beadPx * 0.36))}px monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
@@ -731,6 +756,7 @@ document.getElementById('plate-zoom-canvas').addEventListener('click', e => {
   if (col < 0 || col >= 29 || row < 0 || row >= 29) return;
   const globalRow = z.py * 29 + row;
   const globalCol = z.px * 29 + col;
+  if (z.pattern.colorCodes[globalRow]?.[globalCol] == null) return;
   if (state.completed[globalRow]) {
     state.completed[globalRow][globalCol] = !state.completed[globalRow][globalCol];
   }
@@ -751,12 +777,15 @@ function closeModal() {
 // ============================================================
 function getPlateProgress(px, py) {
   let done = 0;
-  const total = 29 * 29;
-  if (!state.completed) return { done: 0, total };
+  let total = 0;
+  if (!state.currentPattern) return { done: 0, total };
   for (let r = 0; r < 29; r++) {
     const gr = py * 29 + r;
     for (let c = 0; c < 29; c++) {
-      if (state.completed[gr] && state.completed[gr][px * 29 + c]) done++;
+      const gc = px * 29 + c;
+      if (state.currentPattern.colorCodes[gr]?.[gc] == null) continue;
+      total++;
+      if (state.completed?.[gr]?.[gc]) done++;
     }
   }
   return { done, total };
@@ -764,9 +793,9 @@ function getPlateProgress(px, py) {
 
 function updatePlateProgress(px, py) {
   const { done, total } = getPlateProgress(px, py);
-  const pct = Math.round((done / total) * 100);
+  const pct = total ? Math.round((done / total) * 100) : 0;
   document.getElementById('plate-progress').textContent =
-    done === total ? '✓ Complete' : `${done} / ${total} (${pct}%)`;
+    total && done === total ? '✓ Complete' : `${done} / ${total} (${pct}%)`;
 }
 
 let _persistTimer = null;
@@ -812,11 +841,15 @@ function updateZoomHeaders(beadPx) {
     if (z && state.completed) {
       const globalCol = z.px * 29 + i;
       let allDone = true;
+      let hasBeads = false;
       for (let r = 0; r < 29; r++) {
         const gr = z.py * 29 + r;
+        if (z.pattern.colorCodes[gr]?.[globalCol] == null) continue;
+        hasBeads = true;
         if (!state.completed[gr] || !state.completed[gr][globalCol]) { allDone = false; break; }
       }
-      btn.classList.toggle('complete', allDone);
+      btn.disabled = !hasBeads;
+      btn.classList.toggle('complete', hasBeads && allDone);
     }
   });
   document.querySelectorAll('.zoom-row-btn').forEach((btn, i) => {
@@ -824,11 +857,15 @@ function updateZoomHeaders(beadPx) {
     if (z && state.completed) {
       const globalRow = z.py * 29 + i;
       let allDone = true;
+      let hasBeads = false;
       for (let c = 0; c < 29; c++) {
         const gc = z.px * 29 + c;
+        if (z.pattern.colorCodes[globalRow]?.[gc] == null) continue;
+        hasBeads = true;
         if (!state.completed[globalRow] || !state.completed[globalRow][gc]) { allDone = false; break; }
       }
-      btn.classList.toggle('complete', allDone);
+      btn.disabled = !hasBeads;
+      btn.classList.toggle('complete', hasBeads && allDone);
     }
   });
 }
@@ -840,9 +877,11 @@ function toggleZoomRow(row) {
   const globalRow = z.py * 29 + row;
   let allDone = true;
   for (let c = 0; c < 29; c++) {
+    if (z.pattern.colorCodes[globalRow]?.[z.px * 29 + c] == null) continue;
     if (!state.completed[globalRow][z.px * 29 + c]) { allDone = false; break; }
   }
   for (let c = 0; c < 29; c++) {
+    if (z.pattern.colorCodes[globalRow]?.[z.px * 29 + c] == null) continue;
     state.completed[globalRow][z.px * 29 + c] = !allDone;
   }
   reRenderZoom();
@@ -856,9 +895,11 @@ function toggleZoomColumn(col) {
   const globalCol = z.px * 29 + col;
   let allDone = true;
   for (let r = 0; r < 29; r++) {
+    if (z.pattern.colorCodes[z.py * 29 + r]?.[globalCol] == null) continue;
     if (!state.completed[z.py * 29 + r][globalCol]) { allDone = false; break; }
   }
   for (let r = 0; r < 29; r++) {
+    if (z.pattern.colorCodes[z.py * 29 + r]?.[globalCol] == null) continue;
     state.completed[z.py * 29 + r][globalCol] = !allDone;
   }
   reRenderZoom();
@@ -873,6 +914,7 @@ document.getElementById('btn-mark-plate').addEventListener('click', () => {
   const newVal = done < total; // complete if not fully done, uncomplete if fully done
   for (let r = 0; r < 29; r++) {
     for (let c = 0; c < 29; c++) {
+      if (z.pattern.colorCodes[z.py * 29 + r]?.[z.px * 29 + c] == null) continue;
       state.completed[z.py * 29 + r][z.px * 29 + c] = newVal;
     }
   }

@@ -34,6 +34,16 @@ ipcMain.handle('dialog:openFile', async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle('patterns:importCsv', async () => {
+  const result = await dialog.showOpenDialog({
+    properties: ['openFile'],
+    filters: [{ name: 'CSV files', extensions: ['csv'] }]
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const filePath = result.filePaths[0];
+  return { name: path.parse(filePath).name, text: await fs.promises.readFile(filePath, 'utf8') };
+});
+
 ipcMain.handle('file:readImage', async (_event, filePath) => {
   const data = fs.readFileSync(filePath);
   const ext = path.extname(filePath).slice(1).toLowerCase();
